@@ -5,7 +5,7 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.10.0] - 2026-12-10
 
 ### Added
 
@@ -324,7 +324,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Audit findings: SIGINT masking during shutdown, no-auth request
   paths, request body truncation, and health reset semantics.
 
-[Unreleased]: https://github.com/j-stechmann/ollamux/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/j-stechmann/ollamux/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/j-stechmann/ollamux/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/j-stechmann/ollamux/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/j-stechmann/ollamux/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/j-stechmann/ollamux/compare/v0.6.0...v0.7.0
