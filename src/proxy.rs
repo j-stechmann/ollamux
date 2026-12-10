@@ -39,16 +39,16 @@ const SNIPPET: u64 = 256;
 
 const UPSTREAM: &str = "https://ollama.com";
 
-/// Upstream for the binary constructors. Debug builds honor
-/// `OLLAMUX_UPSTREAM` so integration tests can exercise shutdown with a
-/// local slow server; release builds always use the real endpoint unless
-/// built with the test-only `test-upstream` feature.
+/// Upstream for the binary constructors. The `test-upstream` feature (never
+/// enabled by the shipped packages) exposes `OLLAMUX_UPSTREAM` so the
+/// shutdown/drain integration test can point the binary at a local server;
+/// every other build always uses the real endpoint.
 fn default_upstream() -> String {
-    #[cfg(any(debug_assertions, feature = "test-upstream"))]
+    #[cfg(feature = "test-upstream")]
     {
         std::env::var("OLLAMUX_UPSTREAM").unwrap_or_else(|_| UPSTREAM.to_string())
     }
-    #[cfg(not(any(debug_assertions, feature = "test-upstream")))]
+    #[cfg(not(feature = "test-upstream"))]
     {
         UPSTREAM.to_string()
     }

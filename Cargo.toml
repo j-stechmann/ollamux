@@ -26,8 +26,9 @@ serde_json = "1"
 [features]
 default = []
 net = []
-# Test-only: expose the OLLAMUX_UPSTREAM seam in release builds so the
-# shutdown/drain integration test can run under `cargo test --release`.
+# Test-only: expose the OLLAMUX_UPSTREAM seam so the shutdown/drain
+# integration test can point the binary at a local upstream. Never enabled
+# by the shipped packages; release/default builds always use ollama.com.
 test-upstream = []
 
 [profile.release]

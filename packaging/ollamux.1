@@ -249,12 +249,16 @@ Retention is bounded to 25 hourly and 31 daily buckets, 512 historical
 key rows, 256 accounts, 256 models and 128 endpoints (overflow folds into
 .BR <other> );
 there is no per-request log and no prompt or completion content is
-stored. A file is adopted only when it carries the ollamux-stats marker
-and the current schema version; corrupt, foreign, non-regular,
-larger-than-16-MiB or newer-versioned files (and symlinked paths, which
-are treated as non-regular) are left untouched and this process runs in
-memory instead of overwriting them
-(shown as persistence:"blocked" in /_stats). Write failures are logged
+stored. A missing or zero-length file starts fresh (so an empty
+pre-created target is adopted). A non-empty file is adopted only when it
+carries the ollamux-stats marker and the current schema version; corrupt,
+foreign, non-regular, larger-than-16-MiB or newer-versioned files (and
+symlinked paths, which are treated as non-regular) are left untouched and
+this process runs in memory instead of overwriting them (shown as
+persistence:"blocked" in /_stats). The stats path must be an ordinary
+file in a writable directory: a file bind-mount is a mountpoint and the
+atomic rename cannot replace it (Linux returns EBUSY, reported as
+persistence:"blocked"), so mount a directory instead of a single file. Write failures are logged
 and reported as last_flush_error. Flushes use unique temp files and an
 advisory unix owner lock, so a second instance is blocked rather than
 tearing the file. Write failures set last_flush_error and

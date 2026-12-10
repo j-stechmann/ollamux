@@ -1002,8 +1002,9 @@ components:
             `file` = persisted; `memory` = an in-memory meter;
             `blocked` = persistence disabled because the target is
             foreign, corrupt, newer-versioned, oversized, non-regular,
-            unwritable, or owned by another live instance (the process
-            runs in memory); `disabled` = --no-stats /
+            not replaceable (e.g. a file bind-mount), unwritable, or owned
+            by another live instance (the process runs in memory);
+            `disabled` = --no-stats /
             OLLAMUX_NO_STATS (nothing is counted); `error` = the most
             recent flush failed (`last_flush_error` has details).
         persistence_note:

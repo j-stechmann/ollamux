@@ -19,9 +19,10 @@
 //!
 //! Counters are persisted as JSON (`--stats-file`, default under
 //! `$XDG_STATE_HOME`) with an atomic temp-file rename. Persistence is
-//! best-effort: a missing file starts fresh, while unreadable, foreign,
-//! oversized or newer-versioned files are reported and never prevent
-//! startup (they are left untouched and persistence is disabled).
+//! best-effort: a missing or zero-length file starts fresh, while
+//! unreadable, foreign, oversized or newer-versioned files are reported
+//! and never prevent startup (they are left untouched and persistence is
+//! disabled).
 
 use crate::stats::Range;
 use serde::{Deserialize, Serialize};
@@ -447,11 +448,12 @@ impl Meter {
     }
 
     /// Load a persisted file if present, then continue from it. A missing
-    /// file starts fresh. An existing file is adopted only when it carries
-    /// the ollamux marker and the exact supported schema version; foreign,
-    /// corrupt, oversized, non-regular or newer-versioned files are left
-    /// untouched and persistence is disabled (`blocked`) rather than
-    /// risking another program's data. It never fails startup.
+    /// or zero-length file starts fresh. An existing non-empty file is
+    /// adopted only when it carries the ollamux marker and the exact
+    /// supported schema version; foreign, corrupt, oversized, non-regular
+    /// or newer-versioned files are left untouched and persistence is
+    /// disabled (`blocked`) rather than risking another program's data. It
+    /// never fails startup.
     ///
     /// This constructor passes no current-key hints; prefer
     /// [`Meter::open_with_present`] or let `Server::with_meter` apply the
@@ -545,6 +547,10 @@ impl Meter {
                         meta.len()
                     ));
                 }
+                // A zero-length file is a common pre-created target (`touch`,
+                // a placeholder, tmpfiles). It holds no data, so treat it as
+                // absent and start fresh instead of blocking.
+                Ok(meta) if meta.len() == 0 => {}
                 Ok(_) => exists_regular = true,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => {
@@ -975,6 +981,15 @@ impl Meter {
                 self.block_persistence(
                     path,
                     "stats target changed during flush; persistence disabled",
+                );
+                Ok(())
+            }
+            Ok(WriteOutcome::TargetNotReplaceable(e)) => {
+                self.block_persistence(
+                    path,
+                    &format!(
+                        "stats target is not replaceable ({e}); persistence disabled (use a writable directory, not a file mount)"
+                    ),
                 );
                 Ok(())
             }
@@ -1484,12 +1499,12 @@ fn acquire_owner_lock(_path: &Path) -> io::Result<OwnerLock> {
 
 /// Lightweight identity of the target file, used to skip the full
 /// marker/version re-read when the file is still the one this process
-/// wrote. `modified` is `Option` so a platform without mtime support
-/// simply never produces a trusted stamp.
+/// wrote. Both length and mtime are required: if the platform cannot
+/// report mtime, no trusted stamp is produced and every flush re-validates.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TargetStamp {
     len: u64,
-    modified: Option<SystemTime>,
+    modified: SystemTime,
 }
 
 fn target_stamp(path: &Path) -> Option<TargetStamp> {
@@ -1497,18 +1512,21 @@ fn target_stamp(path: &Path) -> Option<TargetStamp> {
     if !meta.file_type().is_file() {
         return None;
     }
+    let modified = meta.modified().ok()?;
     Some(TargetStamp {
         len: meta.len(),
-        modified: meta.modified().ok(),
+        modified,
     })
 }
 
 /// True when the target is absent or is a valid current stats file. A
 /// foreign/corrupt/newer/oversized/non-regular file must never be
-/// overwritten.
+/// overwritten. A zero-length file holds no data and is treated like an
+/// absent target (a pre-created placeholder).
 fn target_is_ours(path: &Path) -> io::Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if !meta.file_type().is_file() => Ok(false),
+        Ok(meta) if meta.len() == 0 => Ok(true),
         Ok(meta) if meta.len() > MAX_STATS_FILE => Ok(false),
         Ok(_) => match std::fs::read(path) {
             Ok(bytes) => Ok(serde_json::from_slice::<Persisted>(&bytes)
@@ -1530,6 +1548,17 @@ enum WriteOutcome {
     /// metadata of an unrelated file that appeared at the target).
     Written(Option<TargetStamp>),
     TargetChanged,
+    /// The target cannot be replaced by an atomic rename (a mountpoint,
+    /// e.g. a file bind-mount). Retrying only rewrites a temp file forever,
+    /// so the caller should block persistence instead.
+    TargetNotReplaceable(io::Error),
+}
+
+/// Whether a rename failure is terminal (retrying cannot help). The
+/// canonical case is a file bind-mount: `rename` onto a mountpoint fails
+/// with `EBUSY` (`ErrorKind::ResourceBusy`) on Unix.
+fn rename_failure_is_terminal(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::ResourceBusy
 }
 
 /// `expected` is the stamp of the file this process last wrote (if any).
@@ -1584,6 +1613,9 @@ fn write_atomic(
     let written = target_stamp(&tmp);
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
+        if rename_failure_is_terminal(&e) {
+            return Ok(WriteOutcome::TargetNotReplaceable(e));
+        }
         return Err(e);
     }
     // Best-effort directory fsync so the rename itself is durable.
@@ -2307,6 +2339,33 @@ mod tests {
     }
 
     #[test]
+    fn zero_length_file_is_treated_as_fresh() {
+        let dir = std::env::temp_dir().join(format!(
+            "ollamux-meter-zero-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("stats.json");
+        // Common pre-created placeholder (e.g. `touch`).
+        std::fs::write(&path, b"").unwrap();
+
+        let m = Meter::open(path.clone());
+        m.record_at(sample(None, UsageCounts::default()), now());
+        m.flush().unwrap();
+        let v = m.render_at(Range::H24, &[], now());
+        assert_eq!(v["persistence"], "file", "{v}");
+        assert!(v["persistence_note"].is_null(), "{v}");
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert!(body.contains("\"marker\": \"ollamux-stats\""), "{body}");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn incompatible_newer_file_is_left_untouched() {
         let dir = std::env::temp_dir().join(format!(
             "ollamux-meter-incompat-{}-{}",
@@ -2513,10 +2572,18 @@ mod tests {
         m.record_at(sample(None, UsageCounts::default()), now());
 
         // Make the directory read-only after the meter acquired its lock,
-        // so creating the temp file fails.
+        // so creating the temp file fails. Root (or a filesystem that
+        // ignores permission bits) bypasses this check; probe first and
+        // skip rather than report a false failure.
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let bypasses_permissions = std::fs::File::create(dir.join("probe")).is_ok();
         let err = m.flush();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = std::fs::remove_file(dir.join("probe"));
+        if bypasses_permissions {
+            let _ = std::fs::remove_dir_all(dir);
+            return;
+        }
         assert!(err.is_err(), "{err:?}");
         let v = m.render_at(Range::H24, &[], now());
         assert!(v["last_flush_error"].as_str().is_some(), "{v}");
@@ -2542,6 +2609,26 @@ mod tests {
         assert_ne!(a, b);
         drop((fa, fb));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn mountpoint_rename_failure_is_terminal() {
+        // EBUSY is what rename(2) returns for a mountpoint (a file
+        // bind-mount); other errors stay retryable.
+        assert!(rename_failure_is_terminal(&std::io::Error::from(
+            std::io::ErrorKind::ResourceBusy
+        )));
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::StorageFull,
+            std::io::ErrorKind::ReadOnlyFilesystem,
+            std::io::ErrorKind::Other,
+        ] {
+            assert!(
+                !rename_failure_is_terminal(&std::io::Error::from(kind)),
+                "{kind:?} should stay retryable"
+            );
+        }
     }
 
     #[test]

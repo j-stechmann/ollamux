@@ -1236,6 +1236,13 @@ fn affinity_pinned_key_death_repins_to_survivor() {
         if retries1 != "1" {
             continue;
         }
+        // No usable pin existed before this first request, so the fallback
+        // to the survivor must still report a miss.
+        let aff1 = header_value(&h1, "x-ollamux-affinity").unwrap_or_default();
+        assert_eq!(
+            aff1, "miss",
+            "dead-key fallback must report an affinity miss"
+        );
 
         let dead_attempts = || {
             up.recorded()

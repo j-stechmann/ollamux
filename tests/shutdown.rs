@@ -107,7 +107,7 @@ fn sigterm_flushes_stats_before_exit() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-#[cfg(all(unix, any(debug_assertions, feature = "test-upstream")))]
+#[cfg(all(unix, feature = "test-upstream"))]
 #[test]
 fn sigterm_waits_for_an_inflight_request() {
     use std::io::{Read, Write};

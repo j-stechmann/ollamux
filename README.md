@@ -363,9 +363,15 @@ Things to know:
   corrupt, foreign, non-regular, newer-versioned or larger-than-16-MiB
   file (including a symlink) is left untouched (`persistence` reports
   `"blocked"`), so a mistyped `--stats-file` cannot silently destroy
-  another file. A file is
-  adopted only when it carries the `ollamux-stats` marker and the current
-  schema version. Only recognized native/Chat/Responses usage shapes are
+  another file. A missing or zero-length file starts fresh (an empty
+  pre-created target is adopted), and a non-empty file is adopted only
+  when it carries the `ollamux-stats` marker and the current schema
+  version. The stats path must be an ordinary file in a writable
+  directory: a **file** bind-mount is a mountpoint and the atomic rename
+  cannot replace it (Linux returns `EBUSY`, reported as
+  `persistence:"blocked"`), so mount a directory (as the shipped
+  container image does) instead of a single file. Only
+  recognized native/Chat/Responses usage shapes are
   read; valid JSON in an unknown wrapper is not scanned (avoiding false
   positives). Write failures are logged, surfaced as `last_flush_error`, and
   reported as `persistence:"error"` until a successful flush.

@@ -30,8 +30,9 @@ jobs:
       - run: cargo test --locked
       - run: cargo test --locked --no-default-features
       # The in-flight drain test needs the OLLAMUX_UPSTREAM seam, which is
-      # debug-only by default; build a release binary with the test feature
-      # so the shipped profile is exercised too.
+      # gated behind the test-only `test-upstream` feature (never shipped).
+      - run: cargo test --locked --features test-upstream --test shutdown
+      # Exercise the shipped (LTO) profile with the seam enabled too.
       - run: cargo test --locked --release --features test-upstream --test shutdown
 
   packaging-lint:

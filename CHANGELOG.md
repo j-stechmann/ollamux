@@ -91,6 +91,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `OLLAMUX_NO_STATS`. `Server::new` remains side-effect-free (in-memory
   statistics); the CLI opts into persistence via `Server::with_meter`.
 
+### Fixed
+
+- A zero-length stats file (a common pre-created target) is treated as a
+  fresh start instead of blocking persistence; only non-empty
+  foreign/corrupt files stay untouched. The stats path must be an ordinary
+  file in a writable directory; a file bind-mount cannot be atomically
+  replaced (use a directory volume).
+- A target that cannot be replaced by the atomic rename (a file
+  bind-mount: `rename` returns `EBUSY`) is reported as
+  `persistence:"blocked"` instead of retrying a doomed temp-file write
+  every 5 s.
+- The pre-rename target stamp requires a readable mtime, so a filesystem
+  that cannot report one never yields a trusted stamp and every flush
+  re-validates the marker/version instead of skipping the check.
+- `OLLAMUX_UPSTREAM` is now gated behind the test-only `test-upstream`
+  feature in every build profile, so a debug binary can no longer be
+  redirected to another upstream by the environment.
+
 ## [0.9.0] - 2026-11-24
 
 ### Changed
