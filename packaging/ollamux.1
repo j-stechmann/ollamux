@@ -72,8 +72,10 @@ Where local request/token counters are persisted. Default, in order:
 else
 .IR ./ollamux-stats.json .
 The file is written atomically every 5 seconds and after the shutdown
-drain; requests still running when the drain deadline expires are
-force-closed and cannot be recorded.
+drain; requests still running when the drain deadline expires are not
+waited for (they keep running until the process exits, so a counter
+recorded after the final flush can be lost). The final flush is bounded
+to 2 seconds, so a wedged stats filesystem cannot hold shutdown open.
 .TP
 .B \-\-no-stats
 Genuinely disable local counting and persistence (also
@@ -231,9 +233,13 @@ as missing usage.
 .PP
 Only the bucket series and window_totals are range-scoped; totals and all
 dimension rows are lifetime (totals_scope:"lifetime"). A request the
-client aborts after the response has started is recorded as status 499 and
-counted under client_aborts, separately from errors (the serving key is
-still credited with a success). Key identity is a
+client aborts after a non-error (2xx/3xx) response has started is recorded
+as status 499 and counted under client_aborts, separately from errors (the
+serving key is still credited with a success). Streaming responses detect
+the failed write directly; buffered detection is best-effort and only
+fires when the relay fails before the whole body has been read, so a body
+small enough to fit in the copy/socket buffers (and any chunked upstream
+response) still reads as success. Key identity is a
 stable non-secret fingerprint in addition to the four-character display
 suffix.
 .PP
@@ -285,11 +291,12 @@ Response headers identify the serving key
 .B SIGINT
 (ctrl-c) or
 .B SIGTERM
-starts a graceful drain for up to 5 seconds before exit; workers keep
+starts a graceful drain for up to 5 seconds, then spends up to 2 seconds
+flushing local counters before exit; workers keep
 serving queued and in-flight requests until the deadline (an instance
-that stays idle for about 0.3 seconds exits early), then anything still
-running is force-closed. A second signal force-quits immediately (exit
-code 130).
+that stays idle for about 0.3 seconds exits early); a request still
+running when the process exits is force-closed. A second signal
+force-quits immediately (exit code 130).
 .SH SECURITY
 The proxy has no authentication: anything that can reach the listen
 address can use your API quota. The default binds the loopback

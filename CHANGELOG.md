@@ -28,8 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `$XDG_STATE_HOME/ollamux/stats.json`, else
   `~/.local/state/ollamux/stats.json` (HOME-less: `./ollamux-stats.json`),
   written atomically every 5 s and after the shutdown drain (requests
-  still in flight when the drain deadline expires are force-closed and
-  cannot be recorded). `--stats-file PATH` overrides the location; `--no-stats`
+  still in flight when the drain deadline expires are not waited for; they
+  may finish during the final flush, but a counter recorded after that
+  snapshot can be lost). `--stats-file PATH` overrides the location; `--no-stats`
   / `OLLAMUX_NO_STATS=1` genuinely disables counting and persistence
   (`/_stats` reports `enabled:false` and no rows). Foreign/corrupt/
   newer-versioned files are preserved (see below).
@@ -63,7 +64,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are pinned, and current keys are prioritised when the key history is
   capped.
 - SIGINT **and SIGTERM** now share the graceful drain/final flush, so
-  systemd/Docker stop persists completed requests. The shipped systemd
+  systemd/Docker stop persists completed requests. The final flush is
+  bounded to 2 s so a wedged stats filesystem cannot hold shutdown open
+  (the last complete file stays intact). The shipped systemd
   unit uses `StateDirectory=ollamux` + `/var/lib/ollamux/stats.json` and
   the container image defaults to a writable `/var/lib/ollamux` volume.
 - Persistence write failures are logged when the error message changes and
@@ -75,11 +78,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   OpenAI-compatible generation/embedding/Responses paths);
   `/api/show`, `/api/ps`, `/api/embeddings` and other management
   endpoints no longer inflate it.
-- Mid-stream client aborts are counted as `client_aborts` (status `499`),
-  separately from `errors` (`ok + errors + client_aborts` equals
-  `requests`). An abort still credits the serving key with a success, so a
-  client going away cannot leave a key one strike away from an unrelated
-  cooldown.
+- Client aborts during a non-error (2xx/3xx) response are counted as
+  `client_aborts` (status `499`), separately from `errors` (`ok + errors +
+  client_aborts` equals `requests`). Streaming responses detect the failed
+  write directly; buffered detection is best-effort and only fires when
+  the relay's write fails before `tiny_http` has read the whole body, so
+  small bodies that fit in the copy/socket buffers (and chunked upstream
+  responses) still read as success. An abort still credits the serving key
+  with a success, so a client going away cannot leave a key one strike
+  away from an unrelated cooldown.
 - Explicit `--stats-file` / `--no-stats` flags take precedence over
   `OLLAMUX_NO_STATS`. `Server::new` remains side-effect-free (in-memory
   statistics); the CLI opts into persistence via `Server::with_meter`.

@@ -14,6 +14,9 @@ const DEFAULT_ADDR: &str = "127.0.0.1:11435";
 const WAITER_CAP: u32 = 32;
 /// Grace-shutdown window before force-exit.
 const DRAIN: Duration = Duration::from_secs(5);
+/// Bound on the final statistics flush after the drain. Local file I/O is
+/// fast; a wedged filesystem must not hold shutdown open past the promise.
+const FINAL_FLUSH: Duration = Duration::from_secs(2);
 
 struct Config {
     addr: String,
@@ -206,12 +209,28 @@ fn main() {
     }
     // Stop workers, then give them the rest of the DRAIN window to finish
     // (their recv timeout is 250 ms), and persist whatever completed. A
-    // request still running when DRAIN expires is force-closed.
+    // request still running when DRAIN expires is left to finish until
+    // process exit (after the bounded flush below); a counter recorded after
+    // that flush's snapshot may be lost.
     worker_stop.store(true, Ordering::SeqCst);
     while !workers.iter().all(|w| w.is_finished()) && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
-    let _ = proxy.meter.flush();
+    flush_within(&proxy.meter, FINAL_FLUSH);
+}
+
+/// Run the final counter flush with a deadline. The thread is detached: on
+/// timeout the process exits and abandons it, which is safe because the
+/// write is an atomic rename (the target holds either the old complete file
+/// or the new one, never a torn mix).
+fn flush_within(meter: &Arc<ollamux::Meter>, budget: Duration) {
+    let meter = Arc::clone(meter);
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = meter.flush();
+        let _ = done.send(());
+    });
+    let _ = wait.recv_timeout(budget);
 }
 
 /// One blocking dispatcher thread per worker; tiny_http's recv() is shared
@@ -278,6 +297,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Config>, Stri
     }
     while let Some(arg) = it.next() {
         let (flag, inline) = split_kv(&arg);
+        let inline_given = inline.is_some();
         let mut value = || match inline {
             Some(v) => Ok(v.to_string()),
             None => it.next().ok_or(format!("missing value for {flag}")),
@@ -302,6 +322,15 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Config>, Stri
                 let path = value()?;
                 if path.is_empty() {
                     return Err("--stats-file requires a non-empty path".to_string());
+                }
+                // A separate token that looks like a flag (`--stats-file
+                // --no-stats`) is almost certainly a missing path; taking it
+                // would silently enable stats and create a file named
+                // "--no-stats". Allow the literal name only via `=`.
+                if !inline_given && path.starts_with('-') {
+                    return Err(format!(
+                        "--stats-file requires a path, got {path:?} (use --stats-file={path} for a literal name)"
+                    ));
                 }
                 cfg.stats_path = Some(std::path::PathBuf::from(path));
                 cfg.stats_enabled = true;
@@ -513,8 +542,8 @@ fn signal_thread<F: Fn()>(_notify: F) {
 mod tests {
     use super::*;
 
-    /// Environment variables are process-global; serialize the two tests
-    /// that mutate them even though the harness runs tests in parallel.
+    /// Environment variables are process-global; serialize the tests that
+    /// mutate them even though the harness runs tests in parallel.
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// The env var must disable affinity on its own — a regression guard:
@@ -563,5 +592,28 @@ mod tests {
         assert!(parse_args(args.into_iter()).is_err(), "empty path rejected");
 
         unsafe { std::env::remove_var("OLLAMUX_NO_STATS") };
+    }
+
+    #[test]
+    fn stats_file_rejects_a_following_flag() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // `--stats-file --no-stats` is a missing path, not a request to
+        // disable stats while creating a file literally named "--no-stats".
+        let args = ["--stats-file".to_string(), "--no-stats".to_string()];
+        assert!(
+            parse_args(args.into_iter()).is_err(),
+            "a flag-looking value must be rejected"
+        );
+
+        // A literal leading-dash name stays expressible with `=`.
+        let args = ["--stats-file=--no-stats".to_string()];
+        let cfg = parse_args(args.into_iter())
+            .expect("args parse")
+            .expect("not help/version");
+        assert_eq!(
+            cfg.stats_path.as_deref(),
+            Some(std::path::Path::new("--no-stats"))
+        );
+        assert!(cfg.stats_enabled);
     }
 }

@@ -109,8 +109,10 @@ pub struct Metrics {
     #[serde(default)]
     pub errors: u64,
     /// Requests the client aborted after the response had started (status
-    /// 499). Tracked separately from `errors`: the upstream key served the
-    /// request, so an abort is neither a success nor a server-side failure.
+    /// 499): a failed streaming write, or a buffered body shorter than the
+    /// upstream `Content-Length`. Tracked separately from `errors`: the
+    /// upstream key served the request, so an abort is neither a success
+    /// nor a server-side failure.
     #[serde(default)]
     pub client_aborts: u64,
     /// Successful requests whose response carried no token counts.

@@ -14,7 +14,7 @@ use crate::stats::{Range as StatsRange, STATS_TTL, StatsSnapshot, StatsTracker};
 use crate::usage::UsageTracker;
 use std::io::{Read, Write};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// Request body cap. Failover needs a replayable buffer; generous for
@@ -100,10 +100,11 @@ fn expects_usage(path: &str) -> bool {
 }
 
 /// Whether a client-visible outcome should credit the serving key with a
-/// success. A mid-stream abort (499) is the client going away after the
-/// upstream response had already started: the key did not fail, so it must
-/// clear any pending strikes just like a 2xx rather than leaving them to
-/// trigger an unrelated cooldown later.
+/// success. A client abort (499) is the client going away after the upstream
+/// response had already started (mid-stream, or a buffered delivery cut
+/// short): the key did not fail, so it must clear any pending strikes just
+/// like a 2xx rather than leaving them to trigger an unrelated cooldown
+/// later.
 fn key_outcome_is_success(status: u16) -> bool {
     status < 400 || status == 499
 }
@@ -116,6 +117,40 @@ struct ActiveGuard<'a>(&'a AtomicUsize);
 impl Drop for ActiveGuard<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Counts bytes pulled through a relay. `tiny_http` reports a client
+/// disconnect during a buffered response as `Ok` (it swallows broken-pipe
+/// errors), so a short delivery can only be inferred from a partial read
+/// against upstream's `Content-Length`. This is best-effort: a body small
+/// enough for the copy/socket buffers to swallow is read in full and looks
+/// like a success.
+struct CountingReader<R> {
+    inner: R,
+    read: Arc<AtomicU64>,
+}
+
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+/// Client-visible status for a buffered relay. When the relay stops reading
+/// before the advertised `Content-Length` is consumed, the client went away
+/// mid-body: record the conventional 499 rather than a false success (which
+/// would also inflate `requests_without_usage`, since the untransmitted tail
+/// carried the counters).
+fn buffered_status(sent_ok: bool, expected_len: Option<u64>, bytes_read: u64, status: u16) -> u16 {
+    if !sent_ok {
+        return 502;
+    }
+    match expected_len {
+        Some(expected) if bytes_read < expected => 499,
+        _ => status,
     }
 }
 
@@ -755,6 +790,12 @@ impl Server {
         };
 
         let status = resp.status();
+        // Remember the advertised body length before the header is filtered
+        // out of the client-visible set: a buffered relay that reads fewer
+        // bytes than this was cut short mid-delivery.
+        let expected_len = resp
+            .header("content-length")
+            .and_then(|v| v.trim().parse::<u64>().ok());
         let headers = curated_response_headers(&resp);
         let reader = resp.into_reader();
         let affinity =
@@ -772,17 +813,20 @@ impl Server {
                 pool: &self.pool,
             })
         } else {
-            Self::respond_buffered(AffOut {
-                req: take(req),
-                status,
-                headers: &headers,
-                reader: Box::new(reader),
-                key: *key,
-                retries: *retries,
-                capture_usage: *capture_usage,
-                affinity,
-                pool: &self.pool,
-            })
+            Self::respond_buffered(
+                AffOut {
+                    req: take(req),
+                    status,
+                    headers: &headers,
+                    reader: Box::new(reader),
+                    key: *key,
+                    retries: *retries,
+                    capture_usage: *capture_usage,
+                    affinity,
+                    pool: &self.pool,
+                },
+                expected_len,
+            )
         }
     }
 
@@ -925,7 +969,7 @@ impl Server {
     /// Non-streaming success relay via tiny_http: it sets framing
     /// (Content-Length/chunked) and handles HEAD and `Expect: 100-continue`
     /// correctly. The reader streams directly to the socket.
-    fn respond_buffered(cx: AffOut<'_>) -> Attempt {
+    fn respond_buffered(cx: AffOut<'_>, expected_len: Option<u64>) -> Attempt {
         let mut hs: Vec<tiny_http::Header> = cx
             .headers
             .iter()
@@ -937,6 +981,10 @@ impl Server {
         }
         hs.push(hv("X-Ollamux-Retries", &cx.retries.to_string()));
         hs.push(identity_header());
+        // HEAD and bodyless statuses never carry a body: a short read there
+        // is normal, so don't treat it as an abort.
+        let body_expected = !matches!(cx.req.method(), tiny_http::Method::Head)
+            && !matches!(cx.status, 100..=199 | 204 | 304);
         // Tee token-bearing bodies into a bounded tail so counters can be
         // read without changing a byte the client receives. Metadata
         // responses bypass the copy entirely.
@@ -946,12 +994,21 @@ impl Server {
         } else {
             (cx.reader, None)
         };
+        let bytes_read = Arc::new(AtomicU64::new(0));
+        let reader: Box<dyn std::io::Read> = Box::new(CountingReader {
+            inner: reader,
+            read: Arc::clone(&bytes_read),
+        });
         let resp =
             tiny_http::Response::new(tiny_http::StatusCode(cx.status), hs, reader, None, None);
-        let status = match cx.req.respond(resp) {
-            Ok(()) => cx.status,
-            Err(_) => 502,
-        };
+        let sent_ok = cx.req.respond(resp).is_ok();
+        let expected_len = if body_expected { expected_len } else { None };
+        let status = buffered_status(
+            sent_ok,
+            expected_len,
+            bytes_read.load(Ordering::Relaxed),
+            cx.status,
+        );
         Attempt::Sent {
             status,
             usage: captured
@@ -1481,12 +1538,12 @@ fn hv(name: &str, value: &str) -> tiny_http::Header {
 
 #[cfg(test)]
 mod tests {
-    use super::key_outcome_is_success;
+    use super::{buffered_status, key_outcome_is_success};
 
     #[test]
     fn client_abort_still_credits_the_key() {
-        // 2xx/3xx are successes; a mid-stream client abort (499) is not the
-        // key's fault and must clear strikes; 4xx/5xx are not successes.
+        // 2xx/3xx are successes; a client abort (499, streaming or buffered)
+        // is not the key's fault and must clear strikes; 4xx/5xx are not.
         for status in [200u16, 204, 302, 499] {
             assert!(key_outcome_is_success(status), "{status} should credit");
         }
@@ -1496,5 +1553,19 @@ mod tests {
                 "{status} should not credit"
             );
         }
+    }
+
+    #[test]
+    fn buffered_relay_reports_a_short_delivery_as_a_client_abort() {
+        // tiny_http returns Ok even when the client disconnected mid-body, so
+        // only the byte count reveals the truncation.
+        assert_eq!(buffered_status(true, Some(100), 100, 200), 200);
+        assert_eq!(buffered_status(true, Some(100), 40, 200), 499);
+        // No Content-Length (chunked upstream): nothing to compare.
+        assert_eq!(buffered_status(true, None, 0, 200), 200);
+        // A real respond error stays a 502.
+        assert_eq!(buffered_status(false, Some(100), 40, 200), 502);
+        // A fully-read body is never an abort.
+        assert_eq!(buffered_status(true, Some(0), 0, 204), 204);
     }
 }

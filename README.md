@@ -306,9 +306,9 @@ affected only by that bounded scanning.
 `totals` and every dimension row are lifetime (`totals_scope`).
 
 ```json
-{"source":"local","enabled":true,"version":2,"since":1756620000,
- "since_iso":"2025-08-31T06:00:00Z","started_at":1756620000,"uptime_s":3600,
- "saved_at":1756623600,"pending_flush":false,
+{"source":"local","enabled":true,"version":2,"since":1788220800,
+ "since_iso":"2026-09-01T00:00:00Z","started_at":1791496800,"uptime_s":3900,
+ "saved_at":1791500700,"pending_flush":false,
  "persistence":"file","persistence_note":null,"last_flush_error":null,
  "range":"24h","granularity":"hour","totals_scope":"lifetime",
  "window":{"from":"2026-10-07T23:00:00Z","until":"2026-10-09T00:00:00Z"},
@@ -325,7 +325,7 @@ affected only by that bounded scanning.
  "endpoints":[{"endpoint":"api/chat","requests":42}],
  "by_status":{"200":40,"429":2},
  "buckets":[{"from":"2026-10-08T23:00:00Z","until":"2026-10-09T00:00:00Z",
-             "partial":false,"requests":1,"input_tokens":2400}]}
+             "partial":true,"requests":1,"input_tokens":2400}]}
 ```
 
 Things to know:
@@ -333,10 +333,16 @@ Things to know:
 - `present` distinguishes currently configured keys from historical rows
   kept after a keys-file change. Configured keys with no traffic yet
   appear with zero counters.
-- A request the client aborts after the response has started is recorded
-  as status `499` and counted under `client_aborts` (not `errors`); the
-  serving key is still credited with a success because the upstream had
-  produced the response. `ok + errors + client_aborts` equals `requests`.
+- A request the client aborts after a non-error (2xx/3xx) response has
+  started is recorded as status `499` and counted under `client_aborts`
+  (not `errors`); the serving key is still credited with a success
+  because the upstream had produced the response. Streaming responses
+  detect the failed relay write directly; buffered detection is
+  best-effort: it fires only when the relay's write fails before
+  `tiny_http` has read the whole body, so a body small enough to fit in
+  the copy/socket buffers (and any chunked upstream response, which has
+  no `Content-Length` to compare) still reads as a success.
+  `ok + errors + client_aborts` equals `requests`.
 - The breakdown is **per key**: identity is a stable non-secret
   fingerprint (`id`) of the full key, so two keys under one `@account`
   are separable here even if their four-character display suffixes
@@ -350,7 +356,10 @@ Things to know:
   an explicit `--stats-file`/`--no-stats` wins over the environment
   variable. The file is written atomically every 5 s and after the
   shutdown drain; requests still in flight when the 5 s drain deadline
-  expires are force-closed and their counters cannot be recorded. A
+  expires are not waited for — they keep running until the process exits,
+  so a counter recorded after the final flush snapshot can be lost. The
+  final shutdown flush is bounded to 2 s, so a wedged stats filesystem
+  cannot hold shutdown open (the last complete file remains intact). A
   corrupt, foreign, non-regular, newer-versioned or larger-than-16-MiB
   file (including a symlink) is left untouched (`persistence` reports
   `"blocked"`), so a mistyped `--stats-file` cannot silently destroy
@@ -455,10 +464,11 @@ a mysterious upstream one — see `/_keys` for per-key state.
   (prompt-cache affinity: `hit`/`miss`/`off`; present only when a key
   served the request).
 - `SIGINT` (ctrl-c) and `SIGTERM` (systemd/Docker stop) drain for up to
-  5 s, then exit; signal again to force-quit. During the drain workers
-  keep serving queued and in-flight requests until the deadline (an
-  instance that stays idle for ~0.3 s exits early); anything still
-  running at the deadline is force-closed.
+  5 s, then spend up to 2 s flushing local counters, then exit; signal
+  again to force-quit. During the drain workers keep serving queued and
+  in-flight requests until the deadline (an instance that stays idle for
+  ~0.3 s exits early); a request still running when the process exits is
+  force-closed.
 - Request bodies are buffered up to 16 MiB (needed for replay across
   failover); larger bodies get `413`.
 - Binds `127.0.0.1:11435` by default (`--addr` to change). The default port
