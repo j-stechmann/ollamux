@@ -482,7 +482,8 @@ impl Pool {
         self.affinity.remove_if(id, key);
     }
 
-    /// The secret for key `i`. Only used to build the Authorization header.
+    /// The secret for key `i`. Used to build the Authorization header and to
+    /// derive the non-secret stats fingerprint.
     pub fn secret_of(&self, key: usize) -> &str {
         &self.keys[key]
     }
