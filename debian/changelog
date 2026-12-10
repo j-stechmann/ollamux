@@ -1,3 +1,20 @@
+ollamux (0.10.0-1) unstable; urgency=medium
+
+  * New: local per-request statistics at GET /_stats?range=24h|7d|30d:
+    request counts, upstream-reported input/cached/output tokens, duration,
+    retries and status, aggregated per key (account + fingerprint), account,
+    model, endpoint and UTC hour/day bucket, with bounded retention and an
+    explicit requests_without_usage counter.
+  * Counters persist by default at $OLLAMUX_STATS_FILE, else
+    $XDG_STATE_HOME/ollamux/stats.json, else
+    ~/.local/state/ollamux/stats.json; --stats-file overrides the path and
+    --no-stats / OLLAMUX_NO_STATS=1 disables counting and persistence.
+  * SIGTERM now shares the graceful drain and final stats flush with SIGINT.
+    The shipped systemd unit uses StateDirectory=ollamux and the container
+    image defaults to a writable /var/lib/ollamux volume.
+
+ -- Jonathan Stechmann <69059260+j-stechmann@users.noreply.github.com>  Thu, 10 Dec 2026 12:00:00 +0000
+
 ollamux (0.9.0-1) unstable; urgency=medium
 
   * Breaking: the keys file now requires an account label,
