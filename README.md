@@ -354,7 +354,8 @@ Things to know:
   `--no-stats` (or `OLLAMUX_NO_STATS=1`) genuinely disables counting and
   persistence — `/_stats` reports `"enabled":false` with empty rows — and
   an explicit `--stats-file`/`--no-stats` wins over the environment
-  variable. The file is written atomically every 5 s and after the
+  variable, and `--no-stats` beats `--stats-file` regardless of order. The
+  file is written atomically every 5 s and after the
   shutdown drain; requests still in flight when the 5 s drain deadline
   expires are not waited for — they keep running until the process exits,
   so a counter recorded after the final flush snapshot can be lost. The

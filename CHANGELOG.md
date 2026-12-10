@@ -108,6 +108,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `OLLAMUX_UPSTREAM` is now gated behind the test-only `test-upstream`
   feature in every build profile, so a debug binary can no longer be
   redirected to another upstream by the environment.
+- An explicit `--no-stats` now wins over `--stats-file` regardless of
+  argument order, instead of the later flag silently re-enabling
+  persistence.
+- The synthetic `(unattributed)` key and account rows are pinned against
+  the key/account cardinality caps, so no-key traffic keeps its own row
+  and per-key sums stay reconcilable with totals even when history is
+  capped.
 
 ## [0.9.0] - 2026-11-24
 

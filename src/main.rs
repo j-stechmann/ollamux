@@ -271,6 +271,11 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Config>, Stri
         stats_enabled: !stats_env_off,
         stats_path: None,
     };
+    // `--no-stats` is authoritative regardless of where it appears: a user
+    // who disables stats must not have them re-enabled by a `--stats-file`
+    // that happens to follow it (the two are independent flags, and the
+    // safer opt-out wins on any order).
+    let mut no_stats_explicit = false;
     let mut it = args.peekable();
     // Splits `--opt=value` into (`--opt`, Some(`value`)); plain `--opt`
     // yields (arg, None) and its value comes from the next argv entry.
@@ -317,7 +322,10 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Config>, Stri
             }
             "-v" | "--verbose" => cfg.verbose = true,
             "--no-affinity" => cfg.affinity = false,
-            "--no-stats" => cfg.stats_enabled = false,
+            "--no-stats" => {
+                no_stats_explicit = true;
+                cfg.stats_enabled = false;
+            }
             "--stats-file" => {
                 let path = value()?;
                 if path.is_empty() {
@@ -354,6 +362,12 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Config>, Stri
                 return Err(format!("unknown argument: {arg:?}"));
             }
         }
+    }
+    if no_stats_explicit {
+        // An explicit --no-stats always wins over --stats-file, whichever
+        // came first; --stats-file still records the path so a later toggle
+        // (or a config reader) sees it.
+        cfg.stats_enabled = false;
     }
     if cfg.usage_aware.is_none() {
         // Flag wins over env (keys precedence is the same shape).
@@ -404,7 +418,9 @@ OPTIONS:
                              ./ollamux-stats.json). Written atomically
                              every 5 s and after the shutdown drain.
     --no-stats               Disable local counters and persistence
-                             (also OLLAMUX_NO_STATS=1; explicit flags win).
+                             (also OLLAMUX_NO_STATS=1; explicit flags win,
+                             and --no-stats beats --stats-file regardless
+                             of argument order).
     -v, --verbose            Verbose stderr (startup banner, per-request log,
                              key cooldowns/deaths, upstream snippets)
     -h, --help               This help
@@ -592,6 +608,31 @@ mod tests {
         assert!(parse_args(args.into_iter()).is_err(), "empty path rejected");
 
         unsafe { std::env::remove_var("OLLAMUX_NO_STATS") };
+    }
+
+    #[test]
+    fn no_stats_wins_over_stats_file_in_any_order() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: ENV_LOCK serializes env mutation in this test binary.
+        unsafe { std::env::remove_var("OLLAMUX_NO_STATS") };
+
+        for args in [
+            vec!["--no-stats", "--stats-file", "/tmp/ollamux-test.json"],
+            vec!["--stats-file", "/tmp/ollamux-test.json", "--no-stats"],
+        ] {
+            let cfg = parse_args(args.iter().map(|s| s.to_string()))
+                .expect("args parse")
+                .expect("not help/version");
+            assert!(
+                !cfg.stats_enabled,
+                "{args:?} must keep stats disabled (--no-stats wins)"
+            );
+            assert_eq!(
+                cfg.stats_path.as_deref(),
+                Some(std::path::Path::new("/tmp/ollamux-test.json")),
+                "{args:?} must still record --stats-file's path"
+            );
+        }
     }
 
     #[test]

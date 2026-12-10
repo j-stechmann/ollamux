@@ -80,7 +80,8 @@ to 2 seconds, so a wedged stats filesystem cannot hold shutdown open.
 .B \-\-no-stats
 Genuinely disable local counting and persistence (also
 .BR OLLAMUX_NO_STATS=1 ;
-explicit flags win). /_stats then reports enabled:false and retains no
+explicit flags win, and \-\-no-stats beats \-\-stats-file regardless of
+order). /_stats then reports enabled:false and retains no
 key, model or endpoint names.
 .TP
 .BR \-h ", " \-\-help
@@ -258,12 +259,12 @@ this process runs in memory instead of overwriting them (shown as
 persistence:"blocked" in /_stats). The stats path must be an ordinary
 file in a writable directory: a file bind-mount is a mountpoint and the
 atomic rename cannot replace it (Linux returns EBUSY, reported as
-persistence:"blocked"), so mount a directory instead of a single file. Write failures are logged
-and reported as last_flush_error. Flushes use unique temp files and an
-advisory unix owner lock, so a second instance is blocked rather than
-tearing the file. Write failures set last_flush_error and
-persistence:"error" until a successful flush. Configured keys with no
-traffic yet appear with zero counters, and historical rows from a previous keys file are marked
+persistence:"blocked"), so mount a directory instead of a single file.
+Flushes use unique temp files and an advisory unix owner lock, so a
+second instance is blocked rather than tearing the file. Write failures
+are logged and set last_flush_error and persistence:"error" until a
+successful flush. Configured keys with no traffic yet appear with zero
+counters, and historical rows from a previous keys file are marked
 present:false. With --no-stats, /_stats reports enabled:false and
 retains no counters or names.
 .SH QUOTA-AWARE KEY SELECTION

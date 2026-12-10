@@ -67,6 +67,14 @@ const MAX_NAME_LEN: usize = 200;
 const MAX_CAPTURE: usize = 1024 * 1024;
 /// Longest streaming line retained while waiting for a newline.
 const MAX_LINE: usize = 64 * 1024;
+/// Synthetic account/key identity for traffic with no pool key (no-auth
+/// paths, admission rejects, body-read errors). It is pinned like a
+/// currently configured key so per-key sums always reconcile with totals.
+const UNATTRIBUTED: &str = "(unattributed)";
+
+fn is_unattributed(name: &str) -> bool {
+    name == UNATTRIBUTED
+}
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -355,7 +363,7 @@ impl Persisted {
             since: if self.since == 0 { now } else { self.since },
             totals: self.totals,
             keys: cap_keys(self.keys, KEY_CAP, present),
-            accounts: cap_named(self.accounts, ACCOUNT_CAP, &|_| false),
+            accounts: cap_named(self.accounts, ACCOUNT_CAP, &|n: &str| is_unattributed(n)),
             models: cap_named(self.models, MODEL_CAP, &|_| false),
             endpoints: cap_named(self.endpoints, ENDPOINT_CAP, &is_token_endpoint),
             by_status: self.by_status,
@@ -740,15 +748,22 @@ impl Meter {
                 let State { keys, present, .. } = &mut *st;
                 bump_key(keys, account, suffix, id, &s, now, present);
             }
-            bump_capped(&mut st.accounts, account, &s, ACCOUNT_CAP, &|_| false, now);
+            bump_capped(
+                &mut st.accounts,
+                account,
+                &s,
+                ACCOUNT_CAP,
+                &|n: &str| is_unattributed(n),
+                now,
+            );
         } else {
             {
                 let State { keys, present, .. } = &mut *st;
                 bump_key(
                     keys,
-                    "(unattributed)",
-                    "(unattributed)",
-                    "(unattributed)",
+                    UNATTRIBUTED,
+                    UNATTRIBUTED,
+                    UNATTRIBUTED,
                     &s,
                     now,
                     present,
@@ -756,10 +771,10 @@ impl Meter {
             }
             bump_capped(
                 &mut st.accounts,
-                "(unattributed)",
+                UNATTRIBUTED,
                 &s,
                 ACCOUNT_CAP,
-                &|_| false,
+                &|n: &str| is_unattributed(n),
                 now,
             );
         }
@@ -1085,13 +1100,19 @@ fn bump_key(
         return;
     }
     // A currently configured key must always own a row: evict the
-    // least-recently-seen non-present historical row into `<other>`.
-    if present.contains(&(account.to_string(), id.to_string())) {
+    // least-recently-seen non-present historical row into `<other>`. The
+    // synthetic `(unattributed)` row is pinned the same way so no-key
+    // traffic stays reconcilable with totals.
+    let pinned =
+        is_unattributed(account) || present.contains(&(account.to_string(), id.to_string()));
+    if pinned {
         if let Some(pos) = rows
             .iter()
             .enumerate()
             .filter(|(_, r)| {
-                r.account != "<other>" && !present.contains(&(r.account.clone(), r.id.clone()))
+                r.account != "<other>"
+                    && !is_unattributed(&r.account)
+                    && !present.contains(&(r.account.clone(), r.id.clone()))
             })
             .min_by_key(|(_, r)| r.last_seen)
             .map(|(i, _)| i)
@@ -1103,7 +1124,9 @@ fn bump_key(
             rows.push(row);
             return;
         }
-        // All rows are present (or `<other>`); allow a bounded overflow.
+        // All rows are configured/pinned (or `<other>`); allow a bounded
+        // overflow (the configured keys plus at most the single
+        // `(unattributed)` row).
         let mut row = new_row(Metrics::default());
         row.metrics.apply(s);
         rows.push(row);
@@ -1149,6 +1172,7 @@ fn ensure_present_keys(rows: &mut Vec<KeyRow>, present: &[(String, String, Strin
                 .enumerate()
                 .filter(|(_, r)| {
                     r.account != "<other>"
+                        && !is_unattributed(&r.account)
                         && !present
                             .iter()
                             .any(|(a, i, _)| a == &r.account && i == &r.id)
@@ -1190,8 +1214,18 @@ fn cap_keys(rows: Vec<KeyRow>, cap: usize, present: &[(String, String, String)])
     let keep = cap - 1;
     let mut keep_flags = vec![false; rows.len()];
     let mut marked = 0usize;
+    // Pin the single synthetic `(unattributed)` row first: it must survive a
+    // capped load so per-key sums keep reconciling with totals even when the
+    // historical table overflows.
+    for (i, row) in rows.iter().enumerate() {
+        if marked < keep && row.account != "<other>" && is_unattributed(&row.account) {
+            keep_flags[i] = true;
+            marked += 1;
+        }
+    }
     for (i, row) in rows.iter().enumerate() {
         if marked < keep
+            && !keep_flags[i]
             && row.account != "<other>"
             && present_set.contains(&(row.account.as_str(), row.id.as_str()))
         {
@@ -2950,6 +2984,74 @@ mod tests {
             accounts.iter().any(|r| r["account"] == "<other>"),
             "account overflow row present"
         );
+    }
+
+    #[test]
+    fn unattributed_row_survives_overflow_caps() {
+        let m = Meter::in_memory();
+        // Fill both key and account tables past their caps with real,
+        // non-present identities.
+        for i in 0..(KEY_CAP.max(ACCOUNT_CAP) + 10) {
+            let account = format!("acct-{i}");
+            let suffix = format!("s{i}");
+            let mut s = sample(
+                Some((&account[..], &suffix[..], &suffix[..])),
+                UsageCounts::default(),
+            );
+            s.usage_expected = false;
+            m.record_at(s, now());
+        }
+        // No-key traffic must still get its own pinned row (and account)
+        // rather than disappearing into `<other>`, so per-key sums reconcile.
+        let mut s = sample(None, UsageCounts::default());
+        s.usage_expected = false;
+        m.record_at(s, now());
+
+        let v = m.render_at(Range::H24, &[], now());
+        let keys = v["keys"].as_array().unwrap();
+        assert!(
+            keys.iter().any(|r| r["account"] == UNATTRIBUTED),
+            "unattributed key row must survive overflow: {v}"
+        );
+        assert!(keys.len() <= KEY_CAP + 1, "{} keys", keys.len());
+        let accounts = v["accounts"].as_array().unwrap();
+        assert!(
+            accounts.iter().any(|r| r["account"] == UNATTRIBUTED),
+            "unattributed account row must survive overflow: {v}"
+        );
+        assert!(accounts.len() <= ACCOUNT_CAP, "{} accounts", accounts.len());
+    }
+
+    #[test]
+    fn cap_keys_keeps_unattributed_history_on_load() {
+        let mut rows: Vec<KeyRow> = (0..(KEY_CAP + 5))
+            .map(|i| KeyRow {
+                account: format!("old-{i}"),
+                id: format!("old-{i}"),
+                suffix: format!("{i:04}"),
+                last_seen: i as u64, // unattributed below is the oldest
+                metrics: Metrics {
+                    requests: 1,
+                    ..Metrics::default()
+                },
+            })
+            .collect();
+        rows.push(KeyRow {
+            account: UNATTRIBUTED.to_string(),
+            id: UNATTRIBUTED.to_string(),
+            suffix: UNATTRIBUTED.to_string(),
+            last_seen: 0,
+            metrics: Metrics {
+                requests: 1,
+                ..Metrics::default()
+            },
+        });
+        let capped = cap_keys(rows, KEY_CAP, &[]);
+        assert!(
+            capped.iter().any(|r| r.account == UNATTRIBUTED),
+            "capped load must keep the unattributed row"
+        );
+        assert!(capped.len() <= KEY_CAP);
     }
 
     #[test]
